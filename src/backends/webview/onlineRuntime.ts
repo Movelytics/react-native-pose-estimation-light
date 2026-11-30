@@ -8,13 +8,18 @@
  *
  * BlazePose: appends `@tensorflow-models/pose-detection` CDN after TF.js
  * (no graph `modelUrl`); the page runtime calls `createDetector`.
+ *
+ * PoseTrackerNet: no TF.js script at all. The page loads LiteRT.js from the
+ * CDN and asks the PoseTracker API for the model with the API key.
  */
 
 import { POSE_RUNTIME_JS, POSE_RUNTIME_VERSION } from './poseRuntimeSource';
 import {
+  buildPoseTrackerNetRuntimeConfig,
   resolvePoseModel,
   type PoseModelAlias,
   type PoseModelKind,
+  type PoseTrackerNetRuntimeConfig,
   type ResolvedPoseModel,
 } from '../../models/poseModels';
 
@@ -44,6 +49,11 @@ export interface OnlineRuntimeParts {
   tfjsWasmPath: string;
   /** Thin page runtime shipped in the package (~50 KB). */
   runtimeJs: string;
+  /**
+   * PoseTrackerNet only (API key): what the page needs to fetch the model.
+   * In memory only — never written to any storage.
+   */
+  poseTrackerNet?: PoseTrackerNetRuntimeConfig | null;
 }
 
 export interface GetOnlineRuntimeOptions {
@@ -58,6 +68,10 @@ export interface GetOnlineRuntimeOptions {
   tfjsVersion?: string;
   /** Override pose-detection version (BlazePose CDN). */
   poseDetectionVersion?: string;
+  /** PoseTracker API key — required by `posetrackernet`, unused otherwise. */
+  apiToken?: string | null;
+  /** PoseTracker API base URL (same as the handshake) — used by `posetrackernet` only. */
+  baseUrl?: string | null;
 }
 
 export function defaultOnlineRuntimeUrls(
@@ -95,6 +109,25 @@ export function getOnlineRuntimeParts(options: GetOnlineRuntimeOptions = {}): On
   });
   if (resolved.kind === 'unsupported') {
     throw new Error(resolved.unsupportedReason ?? `Model "${resolved.modelId}" is unavailable.`);
+  }
+  if (resolved.kind === 'posetrackernet') {
+    // Throws the "needs an API key" error before anything is injected.
+    const poseTrackerNet = buildPoseTrackerNetRuntimeConfig(resolved.variant ?? 'lite', {
+      apiToken: options.apiToken,
+      baseUrl: options.baseUrl,
+    });
+    return {
+      version: POSE_RUNTIME_VERSION,
+      delivery: 'online',
+      modelId: resolved.modelId,
+      modelUrl: null,
+      modelKind: 'posetrackernet',
+      // No TF.js: PoseTrackerNet runs on LiteRT.js, imported by the page runtime.
+      tfjsScriptUrls: [],
+      tfjsWasmPath: defaultOnlineRuntimeUrls(options.tfjsCdnBase, options.tfjsVersion).tfjsWasmPath,
+      runtimeJs: POSE_RUNTIME_JS,
+      poseTrackerNet,
+    };
   }
   if (resolved.kind !== 'blazepose' && !resolved.modelUrl) {
     throw new Error(resolved.unsupportedReason ?? `Model "${resolved.modelId}" is unavailable.`);

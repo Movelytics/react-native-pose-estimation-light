@@ -6,6 +6,10 @@
  * `@tensorflow-models/pose-detection` (no graph URL). The thin page runtime
  * is still inlined from the package. Same camera / adaptive quality /
  * postMessage events as the offline SDK.
+ *
+ * PoseTrackerNet (`parts.modelKind === 'posetrackernet'`): no TF.js script;
+ * the page runtime imports LiteRT.js from the CDN and fetches the model from
+ * the PoseTracker API (`window.__PT_PTN`).
  */
 
 import { Platform } from 'react-native';
@@ -23,7 +27,7 @@ import { POSETRACKER_LOGO_DATA_URL } from './brandAssets';
 import type { OnlineRuntimeParts } from './onlineRuntime';
 
 /** Bumped on every assembler-path change — appears in WebView diag logs. */
-export const POSE_HTML_BUILD = '20260921-blazeposeTfOpts';
+export const POSE_HTML_BUILD = '20261129-posetrackernet';
 
 /** Default boot overlay copy (WebView `loading_message` parity). */
 export const DEFAULT_LOADING_TEXT = 'AI Loading';
@@ -34,7 +38,11 @@ export const WATERMARK_URL =
 
 export interface PoseHtmlOptions {
   facingMode?: 'user' | 'environment';
-  /** Min keypoint score for the in-page skeleton. Default 0.25. */
+  /**
+   * Min keypoint score for the in-page skeleton. Default 0.25.
+   * PoseTrackerNet: its own rule is 0.7 (a keypoint under it has score 0);
+   * this option only counts when it is higher than 0.7.
+   */
   minScore?: number;
   /**
    * getUserMedia resolution hint. Defaults follow the adaptive quality
@@ -177,6 +185,13 @@ function escapeScript(js: string): string {
   return js.replace(/<\/script/gi, '<\\/script');
 }
 
+/**
+ * JSON for an inline <script>: `<` is escaped so no value can close the tag.
+ */
+function scriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
 function escapeAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
@@ -197,6 +212,7 @@ export function buildPoseHtml(parts: OnlineRuntimeParts, options?: PoseHtmlOptio
       : DEFAULT_LOADING_TEXT;
   const watermarkOn = coldStart === 'full' && (options?.showWatermark ?? true);
   const debugHud = !!options?.debugHud;
+  const isPoseTrackerNet = parts.modelKind === 'posetrackernet';
   const config = JSON.stringify({
     facingMode: options?.facingMode ?? 'user',
     minScore: options?.minScore ?? 0.25,
@@ -223,7 +239,8 @@ export function buildPoseHtml(parts: OnlineRuntimeParts, options?: PoseHtmlOptio
     modelId: parts.modelId,
     modelKind: parts.modelKind,
     tfjsWasmPath: parts.tfjsWasmPath,
-    inferFrameSkip: isAndroid
+    // PoseTrackerNet never skips: its next picture goes in as soon as a pose is done.
+    inferFrameSkip: isAndroid && !isPoseTrackerNet
       ? (parts.modelKind === 'blazepose' || parts.modelId === 'blazepose'
           ? ANDROID_INFER_FRAME_SKIP_BLAZEPOSE
           : ANDROID_INFER_FRAME_SKIP)
@@ -237,6 +254,14 @@ export function buildPoseHtml(parts: OnlineRuntimeParts, options?: PoseHtmlOptio
   const cdnScripts = parts.tfjsScriptUrls
     .map((url) => `<script src="${escapeAttr(url)}"></script>`)
     .join('');
+
+  // PoseTrackerNet only: API endpoint + key for the model grant. Emitted in a
+  // global of its own (the page runtime reads it once and clears it) — not in
+  // __PT_CONFIG, and not at all for the other models.
+  const poseTrackerNetGlobal =
+    isPoseTrackerNet && parts.poseTrackerNet
+      ? `;window.__PT_PTN=${scriptJson(parts.poseTrackerNet)}`
+      : '';
 
   return [
     '<!DOCTYPE html><html><head><meta charset="utf-8" />',
@@ -270,6 +295,7 @@ export function buildPoseHtml(parts: OnlineRuntimeParts, options?: PoseHtmlOptio
     ';window.__PT_WEIGHTS_B64=null',
     ';window.__PT_WASM_B64=null',
     ';window.__PT_PIPELINE_WASM_B64=null',
+    poseTrackerNetGlobal,
     ';</script>',
     '<script>', escapeScript(parts.runtimeJs), '</script>',
     '<script>document.getElementById("wm-link").addEventListener("click",function(e){e.preventDefault();if(window.ReactNativeWebView&&window.ReactNativeWebView.postMessage){window.ReactNativeWebView.postMessage(JSON.stringify({type:"posetracker_open_url",url:this.href}));}});</script>',

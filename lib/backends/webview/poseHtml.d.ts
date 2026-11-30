@@ -6,19 +6,27 @@
  * `@tensorflow-models/pose-detection` (no graph URL). The thin page runtime
  * is still inlined from the package. Same camera / adaptive quality /
  * postMessage events as the offline SDK.
+ *
+ * PoseTrackerNet (`parts.modelKind === 'posetrackernet'`): no TF.js script;
+ * the page runtime imports LiteRT.js from the CDN and fetches the model from
+ * the PoseTracker API (`window.__PT_PTN`).
  */
 import type { CapturePriority } from '../../quality/profiles';
 import type { SkeletonDefinition } from '../../types/skeleton';
 import type { OnlineRuntimeParts } from './onlineRuntime';
 /** Bumped on every assembler-path change — appears in WebView diag logs. */
-export declare const POSE_HTML_BUILD = "20260921-blazeposeTfOpts";
+export declare const POSE_HTML_BUILD = "20261129-posetrackernet";
 /** Default boot overlay copy (WebView `loading_message` parity). */
 export declare const DEFAULT_LOADING_TEXT = "AI Loading";
 /** Freemium watermark. Paid plans hide the element; the URL itself does not change. */
 export declare const WATERMARK_URL = "https://www.posetracker.com/?utm_source=watermark&utm_medium=react-native";
 export interface PoseHtmlOptions {
     facingMode?: 'user' | 'environment';
-    /** Min keypoint score for the in-page skeleton. Default 0.25. */
+    /**
+     * Min keypoint score for the in-page skeleton. Default 0.25.
+     * PoseTrackerNet: its own rule is 0.7 (a keypoint under it has score 0);
+     * this option only counts when it is higher than 0.7.
+     */
     minScore?: number;
     /**
      * getUserMedia resolution hint. Defaults follow the adaptive quality

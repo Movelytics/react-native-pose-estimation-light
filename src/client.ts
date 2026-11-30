@@ -23,7 +23,12 @@
  * business events simply start flowing once the engine is up.
  */
 
-import { configure as handshake, ConfigureError, type ConfigureOptions } from './api/configure';
+import {
+  configure as handshake,
+  ConfigureError,
+  DEFAULT_BASE_URL,
+  type ConfigureOptions,
+} from './api/configure';
 import { TrackError, UsageTracker } from './api/track';
 import { EngineLoader, type EngineLoadResult, type FileStore } from './engine/EngineLoader';
 import { createNativeFileStore } from './engine/EngineLoader';
@@ -37,6 +42,15 @@ import type { CustomExerciseDescriptor, EngineSession, PoseTrackerEngine } from 
 import type { PoseBackend, PoseInputFrame } from './backends/PoseBackend';
 import { VisionPoseBackend } from './backends/vision/VisionPoseBackend';
 import { WebViewPoseBackend } from './backends/webview/WebViewPoseBackend';
+import { NativePoseTrackerNetBackend } from './backends/posetrackernet/NativePoseTrackerNetBackend';
+import {
+  poseTrackerNetNativeVariant,
+  type PoseTrackerNetNativeVariant,
+} from './backends/posetrackernet/mapNative';
+import {
+  choosePoseTrackerNetBackend,
+  isPoseTrackerNetNativeAvailable,
+} from './backends/posetrackernet/nativeModule';
 import { findExerciseByIdOrAlias, resolveExerciseName } from './exercises/aliases';
 import {
   isJumpExercise,
@@ -57,7 +71,7 @@ import type {
   PoseTrackerMode,
   PoseTrackerStatus,
 } from './types/events';
-import type { Pose } from './types/pose';
+import { withoutPoseTrackerNetExtras, type Pose } from './types/pose';
 import {
   isExternalFrame,
   type ExternalFrame,
@@ -92,7 +106,13 @@ import {
   type PoseTrackerFeatures,
   type ResolvedFeatures,
 } from './types/features';
-import type { PoseModelAlias } from './models/poseModels';
+import {
+  POSETRACKERNET_NEEDS_API_KEY_MESSAGE,
+  isPoseTrackerNetModel,
+  poseTrackerNetVariant,
+  type PoseModelAlias,
+  type PoseModelInfo,
+} from './models/poseModels';
 
 const MANIFEST_CACHE_KEY = 'session.sealed';
 const ENGINE_VERSION_KEY = 'engine.version';
@@ -120,8 +140,15 @@ const DEFAULT_MOVENET: ModelDescriptor = {
  * - 'vision': Apple Vision (`VNDetectHumanBodyPoseRequest`) — iOS native
  *   builds only, explicit opt-in. No automatic fallback: an init failure
  *   surfaces as status 'error'.
+ * - 'native': the PoseTrackerNet native backend (native camera + model on the
+ *   CPU, at the camera's rate). Only with `model: 'posetrackernet'`, and only
+ *   in a development or production build that contains the SDK's native
+ *   module. `'auto'` already takes it when both hold; `'webview'` forces the
+ *   WebView. Where it is not available (Expo Go, another model) the WebView
+ *   runs instead, with no error. See docs/NATIVE_POSE_BACKENDS.md.
  */
-export type PreferredBackend = 'auto' | 'webview' | 'vision';
+export type PreferredBackend = 'auto' | 'webview' | 'vision' | 'native';
+
 
 export interface PoseTrackerClientOptions extends ConfigureOptions {
   /** Injectable for tests / custom hosts (takes precedence over `preferredBackend`). */
@@ -136,6 +163,20 @@ export interface PoseTrackerClientOptions extends ConfigureOptions {
    * Docs API `model` query parity (`movenet` default, `blazepose`, …).
    * BlazePose loads via CDN pose-detection in the WebView (heavier than
    * MoveNet). Ignored when {@link modelUrl} is set.
+   *
+   * `posetrackernet` (aliases `posetrackernet-lite`, `posetrackernet-ultra`)
+   * selects **PoseTrackerNet**: 39 keypoints (the 17 COCO points first, same
+   * names and order as MoveNet, then 22 more). It **requires an API key and
+   * an internet connection** (no offline / embedded mode): without a key the
+   * view shows a clear error and an `error` event (`invalid_token`) is
+   * emitted — there is no silent fallback to MoveNet. Pass the key to the
+   * client constructor / provider. See {@link getPoseModelInfo} for the
+   * licence notice.
+   *
+   * In a development or production build (not Expo Go) this model runs on the
+   * SDK's **native backend** (camera's rate) unless `preferredBackend` is
+   * `'webview'`. There, plain `posetrackernet` lets the SDK measure the phone
+   * and choose between lite and full; in the WebView it means lite.
    */
   model?: PoseModelAlias;
   /**
@@ -261,6 +302,8 @@ export class PoseTrackerClient {
   private keypointsSuppressionLogged = false;
 
   private readonly options: PoseTrackerClientOptions;
+  /** `options.model` selects PoseTrackerNet (39 keypoints, API key). */
+  private readonly usesPoseTrackerNet: boolean;
 
   constructor(apiToken?: string, options: PoseTrackerClientOptions = {}) {
     // Default: dump every diagnostic line to Metro / logcat so Android FPS
@@ -270,6 +313,10 @@ export class PoseTrackerClient {
       onDiagnostic: options.onDiagnostic ?? defaultDiagnosticLogger,
     };
     this.apiToken = apiToken ?? null;
+    // An explicit modelUrl wins over `model` (custom graph), as for the other aliases.
+    this.usesPoseTrackerNet =
+      isPoseTrackerNetModel(options.model) &&
+      !(typeof options.modelUrl === 'string' && options.modelUrl.trim().length > 0);
     const resolved = resolveFeatures(options.features);
     this.features = resolved.features;
     this.unsupportedFeatureKeys = resolved.unsupportedKeys;
@@ -309,6 +356,9 @@ export class PoseTrackerClient {
     this.tracker = options.usageTracker ?? new UsageTracker({ baseUrl: options.baseUrl });
     this.options.onDiagnostic?.(
       `[posetracker-light] selected backend=${this.backend.name} ` +
+        (this.usesPoseTrackerNet
+          ? `posetrackernetNativeModule=${isPoseTrackerNetNativeAvailable() ? 'present' : 'absent'} `
+          : '') +
         `onlinePoseRuntime=${getOnlineRuntimeVersion()} ` +
         `fileStore=${this.files ? 'native' : 'none'}`,
     );
@@ -322,6 +372,35 @@ export class PoseTrackerClient {
       onAccelerationChange: () => this.notifyState(),
     };
     const preferred = this.options.preferredBackend ?? 'auto';
+
+    // PoseTrackerNet runs natively when the native module is in the app
+    // binary and the host did not force the WebView. Everywhere else (Expo
+    // Go, opted-out builds) it keeps its WebView path below: never an error.
+    if (this.usesPoseTrackerNet && choosePoseTrackerNetBackend(preferred) === 'native') {
+      return new NativePoseTrackerNetBackend({
+        ...shared,
+        // The native core measures the phone, chooses its own set-up and
+        // follows the real rate itself: nothing is given to the adaptive
+        // quality controller, which is tuned for the WebView capture
+        // profiles this backend does not have (no downgrade, no
+        // "device too slow" warning from it).
+        onReady: (info) => {
+          // Usage metering, as on the WebView path: camera started with the model ready.
+          void this.handleCameraStart({ backend: info.backend, profileId: null });
+        },
+        onTrackerEvent: (event) => {
+          this.emit(event);
+        },
+      });
+    }
+    if (preferred === 'native') {
+      this.options.onDiagnostic?.(
+        this.usesPoseTrackerNet
+          ? "[posetracker] preferredBackend='native': the PoseTrackerNet native module is not in this app binary " +
+              '(Expo Go, or a build without it) — running in the WebView.'
+          : "[posetracker] preferredBackend='native' only applies to model 'posetrackernet' — running in the WebView.",
+      );
+    }
 
     if (preferred === 'vision') {
       // Explicit opt-in only (iOS native build). On Android / Expo Go,
@@ -524,7 +603,10 @@ export class PoseTrackerClient {
   private async doPreload(): Promise<void> {
     // 1. Online runtime descriptor (thin page runtime + CDN/model URLs).
     //    Network fetch of TF.js/model happens inside the WebView at warm-up.
-    await this.getRuntimeParts();
+    //    Not for the PoseTrackerNet native backend: it has no page to build.
+    if (!(this.backend instanceof NativePoseTrackerNetBackend)) {
+      await this.getRuntimeParts();
+    }
 
     // 2. Handshake — optional for keypoints-only; required path for engine.
     //    Never fatal by itself (offline API / no key → keypoints-only).
@@ -587,9 +669,75 @@ export class PoseTrackerClient {
    */
   getRuntimeParts(): Promise<OnlineRuntimeParts> {
     if (!this.runtimePromise) {
-      this.runtimePromise = Promise.resolve(this.loadOnlineRuntime());
+      this.runtimePromise = this.usesPoseTrackerNet
+        ? this.loadPoseTrackerNetRuntime()
+        : Promise.resolve(this.loadOnlineRuntime());
     }
     return this.runtimePromise;
+  }
+
+  /**
+   * Build + licence notice of the pose model the WebView loaded, when the
+   * model comes with one (PoseTrackerNet: name, version, variant, licence
+   * `notice` / `attribution` / `url` as granted by the API). Null for
+   * MoveNet / BlazePose, and until the model is loaded.
+   */
+  getPoseModelInfo(): PoseModelInfo | null {
+    const backend = this.backend;
+    return backend instanceof WebViewPoseBackend || backend instanceof NativePoseTrackerNetBackend
+      ? backend.getPoseModelInfo()
+      : null;
+  }
+
+  /**
+   * What the PoseTrackerNet native core needs to start (used by the SDK's
+   * camera view on the native backend): the API key, the same API base as the
+   * `/api/sdk/configure` handshake, and the variant of the model alias
+   * (`auto` for plain `posetrackernet`). Without an API key it throws the
+   * same error as the WebView path and emits the same `error` event
+   * (`invalid_token`). The key is read at each camera mount, so a later
+   * `configure(apiToken)` + remount works.
+   */
+  getPoseTrackerNetNativeConfig(): {
+    apiKey: string;
+    apiBase: string;
+    variant: PoseTrackerNetNativeVariant;
+  } {
+    const apiKey = (this.apiToken ?? '').trim();
+    const apiBase = (this.options.baseUrl ?? DEFAULT_BASE_URL).trim();
+    const variant = poseTrackerNetNativeVariant(this.options.model);
+    if (!variant) {
+      throw new Error("The PoseTrackerNet native backend needs model: 'posetrackernet'.");
+    }
+    if (!apiKey || !apiBase) {
+      this.reportError({
+        type: 'error',
+        code: 'invalid_token',
+        message: POSETRACKERNET_NEEDS_API_KEY_MESSAGE,
+      });
+      throw new Error(POSETRACKERNET_NEEDS_API_KEY_MESSAGE);
+    }
+    return { apiKey, apiBase: apiBase.replace(/\/+$/, ''), variant };
+  }
+
+  /**
+   * PoseTrackerNet path of {@link getRuntimeParts}: a missing API key rejects
+   * with a clear error (and an `error` event) instead of throwing
+   * synchronously or falling back to MoveNet. Not cached on failure, so a
+   * later `configure(apiToken)` + remount works.
+   */
+  private async loadPoseTrackerNetRuntime(): Promise<OnlineRuntimeParts> {
+    try {
+      return this.loadOnlineRuntime();
+    } catch (err) {
+      this.runtimePromise = null;
+      this.reportError({
+        type: 'error',
+        code: 'invalid_token',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
   }
 
   /**
@@ -608,6 +756,13 @@ export class PoseTrackerClient {
       modelUrl: this.options.modelUrl,
       tfjsCdnBase: this.options.tfjsCdnBase,
       tfjsVersion: this.options.tfjsVersion,
+      ...(this.usesPoseTrackerNet
+        ? {
+            apiToken: this.apiToken,
+            // Same API base as the /api/sdk/configure handshake.
+            baseUrl: this.options.baseUrl ?? DEFAULT_BASE_URL,
+          }
+        : {}),
     });
     this.options.onDiagnostic?.(
       `[posetracker-light] pose-runtime online version=${parts.version} ` +
@@ -768,6 +923,9 @@ export class PoseTrackerClient {
   configure(apiToken?: string): Promise<boolean> {
     if (apiToken !== undefined && apiToken !== this.apiToken) {
       this.apiToken = apiToken;
+      // PoseTrackerNet is granted to the API key: rebuild the page config
+      // for the next WebView mount.
+      if (this.usesPoseTrackerNet) this.runtimePromise = null;
       this.configurePromise = null;
       // New credentials: re-handshake (the previous one may be keyless).
       this.handshakePromise = null;
@@ -989,6 +1147,19 @@ export class PoseTrackerClient {
   }
 
   private resolveModel(): ModelDescriptor {
+    if (this.usesPoseTrackerNet) {
+      const variant = poseTrackerNetVariant(this.options.model) ?? 'lite';
+      return {
+        modelId: `posetrackernet-${variant}`,
+        format: 'tflite',
+        inputSize: 192,
+        // On the native backend plain `posetrackernet` lets the core choose.
+        version:
+          this.backend instanceof NativePoseTrackerNetBackend
+            ? (poseTrackerNetNativeVariant(this.options.model) ?? 'auto')
+            : variant,
+      };
+    }
     if (this.manifest) {
       const model = this.manifest.models[this.manifest.resolvedProfile];
       if (model) {
@@ -1275,7 +1446,12 @@ export class PoseTrackerClient {
   async warmupExternal(): Promise<void> {
     const backend = this.backend;
     if (!(backend instanceof WebViewPoseBackend)) {
-      throw new Error('warmupExternal() requires the WebView backend (preferredBackend auto or webview).');
+      throw new Error(
+        backend instanceof NativePoseTrackerNetBackend
+          ? "warmupExternal() requires the WebView backend: the PoseTrackerNet native backend reads the camera only. Create the client with preferredBackend: 'webview'."
+          : 'warmupExternal() requires the WebView backend (preferredBackend auto or webview).',
+      );
+
     }
     if (!this.externalWarmerRequested) {
       this.externalWarmerRequested = true;
@@ -1317,7 +1493,12 @@ export class PoseTrackerClient {
   private async processExternalFrame(frame: ExternalFrame): Promise<ExternalFrameResult> {
     const backend = this.backend;
     if (!(backend instanceof WebViewPoseBackend)) {
-      throw new Error('processFrame: external frames require the WebView backend.');
+      throw new Error(
+        backend instanceof NativePoseTrackerNetBackend
+          ? "processFrame: external frames require the WebView backend. Create the client with preferredBackend: 'webview'."
+          : 'processFrame: external frames require the WebView backend.',
+      );
+
     }
     if (!this.externalReady || !backend.isWarm()) {
       throw new Error('processFrame: call warmupExternal() and wait for it to resolve first.');
@@ -1376,7 +1557,11 @@ export class PoseTrackerClient {
       // keep throwing at camera rate (battery). After a streak of failures
       // the session is terminated with an error event.
       try {
-        this.session.processPose(pose);
+        // PoseTrackerNet sends 39 keypoints: the engine is given the same 17
+        // (same names, order, fields) it receives with MoveNet.
+        this.session.processPose(
+          this.usesPoseTrackerNet ? withoutPoseTrackerNetExtras(pose) : pose,
+        );
         this.sessionErrorStreak = 0;
       } catch (err) {
         this.sessionErrorStreak += 1;

@@ -8,8 +8,11 @@
  *
  * BlazePose: appends `@tensorflow-models/pose-detection` CDN after TF.js
  * (no graph `modelUrl`); the page runtime calls `createDetector`.
+ *
+ * PoseTrackerNet: no TF.js script at all. The page loads LiteRT.js from the
+ * CDN and asks the PoseTracker API for the model with the API key.
  */
-import { type PoseModelAlias, type PoseModelKind } from '../../models/poseModels';
+import { type PoseModelAlias, type PoseModelKind, type PoseTrackerNetRuntimeConfig } from '../../models/poseModels';
 /** TF.js version pinned for CDN scripts (matches offline SDK build). */
 export declare const ONLINE_TFJS_VERSION = "4.22.0";
 /** pose-detection UMD pin (BlazePose). */
@@ -31,6 +34,11 @@ export interface OnlineRuntimeParts {
     tfjsWasmPath: string;
     /** Thin page runtime shipped in the package (~50 KB). */
     runtimeJs: string;
+    /**
+     * PoseTrackerNet only (API key): what the page needs to fetch the model.
+     * In memory only — never written to any storage.
+     */
+    poseTrackerNet?: PoseTrackerNetRuntimeConfig | null;
 }
 export interface GetOnlineRuntimeOptions {
     model?: PoseModelAlias;
@@ -44,6 +52,10 @@ export interface GetOnlineRuntimeOptions {
     tfjsVersion?: string;
     /** Override pose-detection version (BlazePose CDN). */
     poseDetectionVersion?: string;
+    /** PoseTracker API key — required by `posetrackernet`, unused otherwise. */
+    apiToken?: string | null;
+    /** PoseTracker API base URL (same as the handshake) — used by `posetrackernet` only. */
+    baseUrl?: string | null;
 }
 export declare function defaultOnlineRuntimeUrls(cdnBase?: string, tfjsVersion?: string): OnlineRuntimeUrls;
 export declare function defaultPoseDetectionCdnUrl(cdnBase?: string, version?: string): string;
